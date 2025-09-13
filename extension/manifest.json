@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "LegalLens",
+  "version": "0.1.0",
+  "description": "Finds Privacy Policy pages and sends them to LegalLens backend for quick summaries.",
+  "permissions": ["storage"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "css": ["ui.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "LegalLens"
+  },
+  "commands": {
+    "toggle-legallens": {
+      "suggested_key": { "default": "Ctrl+Shift+L" },
+      "description": "Toggle LegalLens panel"
+    }
+  }
+}

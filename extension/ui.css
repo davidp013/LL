@@ -1,0 +1,8 @@
+/* Optional extra theming; core styles are injected by content.js inside Shadow DOM. */
+
+:root {
+  --ll-bg: #ffffff;
+  --ll-fg: #111111;
+  --ll-muted: #f5f5f5;
+  --ll-border: #e7e7e7;
+}
