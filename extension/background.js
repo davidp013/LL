@@ -1,48 +1,24 @@
-/* LegalLens background service worker — fetches cross-origin HTML
-   + handles toolbar icon click and keyboard shortcut to toggle the panel
-*/
+const cache = new Map(); // key: url -> response
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  (async () => {
-    try {
-      if (msg?.type === "PING") {
-        sendResponse({ ok: true, ts: Date.now() });
-        return;
-      }
-      if (msg?.type === "FETCH_POLICY_HTML" && msg.url) {
-        const res = await fetch(msg.url, { credentials: "omit", cache: "no-store" });
-        const text = await res.text();
-        sendResponse(text);
-        return;
-      }
-      sendResponse(null);
-    } catch (e) {
-      console.debug("LL background error:", e?.message || e);
-      sendResponse(null);
-    }
-  })();
-  return true; // keep channel open for async sendResponse
+  if (msg?.kind !== "LL_SCORE") return;
+  const { bundle } = msg;
+  const key = bundle.url;
+  if (cache.has(key)) { sendResponse(cache.get(key)); return true; }
+
+  fetch("http://localhost:8000/score", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(bundle)
+  })
+  .then(r => r.json())
+  .then(data => { cache.set(key, data); sendResponse(data); })
+  .catch(err => { console.warn("LL /score error", err); sendResponse(null); });
+
+  return true; // keeps the message channel open for async sendResponse
 });
 
-// Toolbar icon -> toggle panel in the active tab
-chrome.action.onClicked.addListener(async (tab) => {
-  try {
-    if (!tab?.id) return;
-    await chrome.tabs.sendMessage(tab.id, { type: "LL_TOGGLE_PANEL" });
-  } catch (e) {
-    console.debug("LL toggle via action failed:", e?.message || e);
-  }
-});
-
-// Keyboard shortcut (Ctrl+Shift+L) -> toggle panel
-chrome.commands?.onCommand.addListener(async (cmd) => {
-  if (cmd !== "toggle-legallens") return;
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      await chrome.tabs.sendMessage(tab.id, { type: "LL_TOGGLE_PANEL" });
-    }
-  } catch (e) {
-    console.debug("LL toggle via command failed:", e?.message || e);
-  }
+// (Optional) Only scan once per navigation:
+chrome.webNavigation.onCommitted.addListener(({ tabId, url }) => {
+  chrome.tabs.sendMessage(tabId, { kind: "LL_TRIGGER", url });
 });

@@ -1,4 +1,7 @@
-(async () => {
+(function () {
+  if (window.__ll_scanned__) return;          // simple scan lock
+  window.__ll_scanned__ = true;
+
   const bundle = {
     url: location.href,
     transport: { https: location.protocol === "https:" },
@@ -11,12 +14,10 @@
     },
     net: { redirect_count: 0 }
   };
-  try {
-    const r = await fetch("http://localhost:8000/score", {
-      method: "POST", headers: {"Content-Type":"application/json"},
-      body: JSON.stringify(bundle)
-    });
-    const data = await r.json();
-    console.log("LegalLens verdict:", data);
-  } catch(e){ console.warn("LL score error", e); }
+
+  chrome.runtime.sendMessage({ kind: "LL_SCORE", bundle }, (resp) => {
+    if (!resp) return;
+    console.log("LegalLens verdict:", resp);
+    // TODO: render your UI badge here if you want (or let background do it)
+  });
 })();
