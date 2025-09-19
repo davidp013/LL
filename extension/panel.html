@@ -1,0 +1,43 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>LegalLens</title>
+    <link rel="stylesheet" href="panel.css" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src * data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src http://localhost:8000 http://127.0.0.1:8000;">
+  </head>
+  <body>
+    <div id="ll-root">
+      <div class="ll-header">
+        <div class="ll-title">LegalLens</div>
+        <div class="ll-score"><span id="ll-score">–</span></div>
+      </div>
+
+      <div class="ll-chips" id="ll-chips"></div>
+
+      <div class="ll-tabs">
+        <button class="ll-tab ll-tab--active" data-tab="summary">Summary</button>
+        <button class="ll-tab" data-tab="details">Details</button>
+      </div>
+
+      <div class="ll-tabpanes">
+        <div id="pane-summary" class="ll-pane ll-pane--active">
+          <div class="ll-verdict">Verdict: <strong id="ll-verdict">–</strong></div>
+          <ul class="ll-reasons" id="ll-reasons"></ul>
+        </div>
+
+        <div id="pane-details" class="ll-pane">
+          <div class="ll-breakdown" id="ll-breakdown">
+            <div class="ll-muted">Loading breakdown…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ll-footer">
+        <span class="ll-muted">Click ✕ to hide</span>
+        <button id="ll-close" class="ll-close">✕</button>
+      </div>
+    </div>
+    <script src="panel.js"></script>
+  </body>
+</html>

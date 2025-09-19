@@ -1,350 +1,236 @@
-/* LegalLens content script — robust scan with retries/dedup to avoid resummarizing,
-   plus probing common paths and manual controls.
-*/
-
-console.log("[LegalLens] content script loaded on", location.href);
-
-const BACKEND_URL = "http://localhost:8000/summarize"; // change if needed
-
-// Broader SK/CZ/EN hints
-const POLICY_HINTS = [
-  // English
-  "privacy policy","privacy","data protection","gdpr","cookie policy","cookies",
-  // Slovak
-  "zásady ochrany osobných údajov","ochrana osobných údajov","spracovanie osobných údajov",
-  "ochrana súkromia","súkromie","sukromie","podmienky ochrany súkromia",
-  "cookies","súbory cookie","subory cookie","zásady používania súborov cookie","zasady pouzivania suborov cookie",
-  // Czech
-  "zásady ochrany osobních údajů","ochrana osobních údajů","ochrana soukromí","soukromí",
-  "souborů cookie","zpracování osobních údajů",
-  // slugs
-  "privacy-policy","privacy","gdpr","ochrana-osobnych-udajov","zasady-ochrany-osobnych-udajov",
-  "ochrana-osobnich-udaju","ochrana-soukromi","cookies","cookie-policy","policy/privacy"
-].map(s => s.toLowerCase());
-
-// Probe when no link found
-const PROBE_PATHS = [
-  "/privacy","/privacy-policy","/policy/privacy","/gdpr",
-  "/ochrana-osobnych-udajov","/zasady-ochrany-osobnych-udajov","/ochrana-sukromia","/sukromie",
-  "/ochrana-osobnich-udaju","/ochrana-soukromi",
-  "/cookies","/cookie-policy","/zasady-pouzivania-suborov-cookie"
-];
-
-// --- state & utils ---
-const state = {
-  runSeq: 0,
-  inFlightSeq: 0,
-  summarizedUrls: new Set(),   // per-page session
-  autoDone: false,
-  observer: null
-};
-
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-async function pingSW() {
-  try { await chrome.runtime.sendMessage({ type: "PING" }); } catch {}
+// ========= Mixed-content detection =========
+function detectMixedContent() {
+  if (location.protocol !== "https:") return false;
+  const sels = [
+    'img[src^="http:"]','script[src^="http:"]','link[href^="http:"]',
+    'iframe[src^="http:"]','audio[src^="http:"]','video[src^="http:"]','source[src^="http:"]'
+  ];
+  return sels.some((s) => document.querySelector(s));
 }
 
-async function sendBg(msg, retries = 2) {
-  for (let i = 0; i <= retries; i++) {
-    try {
-      return await chrome.runtime.sendMessage(msg);
-    } catch (e) {
-      const m = String(e?.message || e);
-      // Handles MV3 worker sleep or reload: wake & retry
-      if (m.includes("Extension context invalidated") || m.includes("The message port closed")) {
-        await sleep(200);
-        await pingSW();
-        await sleep(200);
-        continue;
-      }
-      throw e;
-    }
-  }
-  throw new Error("Background unavailable");
+// ========= Bundle collection =========
+function collectBundle(hstsVal) {
+  const ctas = Array.from(document.querySelectorAll("a,button"))
+    .slice(0, 50)
+    .map((el) => ({
+      text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 120),
+      href: el.href || ""
+    }));
+
+  const policyLinks = Array.from(
+    document.querySelectorAll('a[href*="privacy"], a[href*="terms"], a[href*="policy"]')
+  ).slice(0,10).map((a) => a.href);
+
+  return {
+    url: location.href,
+    transport: {
+      https: location.protocol === "https:",
+      hsts: hstsVal,
+      mixed_content: detectMixedContent()
+    },
+    page: {
+      title: document.title || "",
+      h1: document.querySelector("h1")?.innerText?.trim().slice(0,200) || "",
+      favicon_url: (() => {
+        const link = document.querySelector('link[rel~="icon"]');
+        return link ? new URL(link.getAttribute("href"), location.href).href : "";
+      })()
+    },
+    dom: {
+      primary_ctas: ctas,
+      paths: [location.pathname],
+      payments: [],
+      identity_blocks: [],
+      policy_links: policyLinks
+    },
+    net: { redirect_count: 0 }
+  };
 }
 
-function createPanel() {
-  if (document.getElementById("legallens-root")) return;
+// ========= Soft-block interstitial =========
+function showLLInterstitial(data) {
+  if (document.getElementById("__ll_interstitial__")) return;
+
+  const shade = document.createElement("div");
+  shade.id = "__ll_interstitial__";
+  shade.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2147483646";
+
+  const card = document.createElement("div");
+  card.style.cssText =
+    "position:fixed;left:50%;top:20%;transform:translateX(-50%);max-width:560px;padding:18px 20px;background:#fff;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.3);z-index:2147483647;font:14px/1.4 system-ui,Segoe UI,Roboto";
+
+  card.innerHTML = `
+    <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px;">
+      <div style="width:10px;height:10px;border-radius:50%;background:#d32f2f;"></div>
+      <div style="font-weight:600">Known malicious URL in redirect chain</div>
+    </div>
+    <div style="margin-bottom:12px;color:#333">
+      ${data?.reason || "This page loaded through a URL known for phishing/malware."}<br>
+      ${data?.hop_url ? `<small style="color:#666">Hop: ${data.hop_url}</small>` : ""}
+    </div>
+    <div style="display:flex;gap:10px;justify-content:flex-end">
+      <button id="ll-stop" style="padding:8px 12px;border:1px solid #ddd;border-radius:8px;background:#f5f5f5;cursor:pointer">Go back</button>
+      <button id="ll-continue" style="padding:8px 12px;border:0;border-radius:8px;background:#1976d2;color:white;cursor:pointer">Continue anyway</button>
+    </div>
+  `;
+
+  shade.addEventListener("click", (e) => {
+    if (e.target === shade) document.body.removeChild(shade);
+  });
+  card.querySelector("#ll-stop").addEventListener("click", () => {
+    try { history.back(); } catch {}
+    document.body.removeChild(shade);
+  });
+  card.querySelector("#ll-continue").addEventListener("click", () => {
+    document.body.removeChild(shade);
+  });
+
+  shade.appendChild(card);
+  document.body.appendChild(shade);
+}
+
+// ========= Isolated UI via web-accessible iframe =========
+let __ll_frameHost = null;
+let __ll_frame = null;
+let __ll_panelReady = false;
+
+function ensurePanelFrame() {
+  if (__ll_frameHost) return __ll_frameHost;
 
   const host = document.createElement("div");
-  host.id = "legallens-root";
-  document.documentElement.appendChild(host);
+  host.id = "__ll_iframe_host__";
+  host.style.position = "fixed";
+  host.style.zIndex = "2147483647";
+  host.style.right = "12px";
+  host.style.bottom = "12px";
+  host.style.pointerEvents = "none";
+  (document.body || document.documentElement).appendChild(host);
 
-  const shadow = host.attachShadow({ mode: "open" });
-  const wrapper = document.createElement("div");
-  wrapper.className = "ll-wrapper";
-  wrapper.innerHTML = `
-    <div class="ll-panel ll-hidden" id="ll-panel">
-      <div class="ll-header">
-        <span>LegalLens · Privacy Summary</span>
-        <button class="ll-close" id="ll-close">×</button>
-      </div>
-      <div class="ll-body" id="ll-body">
-        <div class="ll-status">Scanning for Privacy/Cookie Policy…</div>
-      </div>
-      <div class="ll-footer" id="ll-footer">
-        <input class="ll-input" id="ll-url" placeholder="Paste policy URL (https://…)" />
-        <button class="ll-btn" id="ll-fetch">Fetch</button>
-        <button class="ll-btn" id="ll-select">Summarize selection</button>
-        <button class="ll-btn" id="ll-rescan">Rescan</button>
-      </div>
-    </div>
-    <button class="ll-fab" id="ll-toggle" title="LegalLens">LL</button>
-  `;
+  const frame = document.createElement("iframe");
+  frame.title = "LegalLens";
+  frame.src = chrome.runtime.getURL("panel.html");
+  frame.style.width = "360px";
+  frame.style.height = "120px";
+  frame.style.border = "0";
+  frame.style.borderRadius = "12px";
+  frame.style.boxShadow = "0 8px 24px rgba(0,0,0,.45)";
+  frame.style.pointerEvents = "auto";
+  frame.referrerPolicy = "no-referrer";
 
-  const style = document.createElement("style");
-  style.textContent = `
-    .ll-wrapper { all: initial; }
-    .ll-panel { position: fixed; bottom: 90px; right: 24px; width: 420px; max-height: 70vh;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.25); border-radius: 12px; background: #fff; color: #111;
-      font: 14px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;
-      display: flex; flex-direction: column; overflow: hidden; z-index: 2147483647; }
-    .ll-hidden { display: none; }
-    .ll-header { display:flex; align-items:center; justify-content: space-between;
-      padding: 10px 12px; background: #f5f5f5; border-bottom: 1px solid #e7e7e7; font-weight: 600; }
-    .ll-close { all: unset; cursor: pointer; font-size: 18px; padding: 2px 6px; }
-    .ll-body { padding: 12px; overflow: auto; white-space: pre-wrap; }
-    .ll-footer { border-top: 1px solid #eee; padding: 8px 12px; display:flex; gap: 8px; align-items: center; }
-    .ll-btn { all: unset; background: #111; color: #fff; padding: 6px 10px; border-radius: 8px; cursor: pointer; }
-    .ll-input { all: unset; flex: 1 1 auto; border: 1px solid #ddd; border-radius: 8px; padding: 6px 8px; }
-    .ll-fab { all: unset; position: fixed; bottom: 24px; right: 24px; width: 48px; height: 48px; border-radius: 50%;
-      background: #111; color: #fff; display: grid; place-items: center; font-weight: 700; cursor: pointer;
-      box-shadow: 0 8px 20px rgba(0,0,0,0.2); z-index: 2147483647; }
-    .ll-chip { display:inline-block; padding: 2px 6px; border-radius: 999px; font-size: 12px; background:#eee; margin-right: 6px; }
-    .ll-section { margin-bottom: 10px; }
-    .ll-h { font-weight: 700; margin-bottom: 6px; }
-    .ll-error { color: #b00020; }
-  `;
-
-  shadow.appendChild(style);
-  shadow.appendChild(wrapper);
-
-  const panelEl = shadow.getElementById("ll-panel");
-  const panelContentEl = shadow.getElementById("ll-body");
-  const urlInputEl = shadow.getElementById("ll-url");
-
-  // expose to outer scope via dataset (so handlers can access)
-  host.dataset.panel = "1";
-
-  shadow.getElementById("ll-toggle").addEventListener("click", () => {
-    panelEl.classList.toggle("ll-hidden");
-  });
-  shadow.getElementById("ll-close").addEventListener("click", () => {
-    panelEl.classList.add("ll-hidden");
-  });
-  shadow.getElementById("ll-rescan").addEventListener("click", () => {
-    state.autoDone = false; // allow another auto run
-    panelContentEl.innerHTML = '<div class="ll-status">Rescanning…</div>';
-    findAndSummarize({ force: true });
-  });
-  shadow.getElementById("ll-fetch").addEventListener("click", async () => {
-    const u = (urlInputEl.value || "").trim();
-    if (!u) return;
-    await fetchAndSummarize(u, null, { force: true });
-  });
-  shadow.getElementById("ll-select").addEventListener("click", async () => {
-    const sel = getSelection()?.toString() || "";
-    if (!sel || sel.length < 40) {
-      panelContentEl.innerHTML = `<div class="ll-error">Select some policy text on the page, then click "Summarize selection".</div>`;
-      return;
-    }
-    const html = `<html><body><main>${sel.replaceAll("<","&lt;")}</main></body></html>`;
-    await fetchAndSummarize(location.href + "#selection", html, { force: true });
+  // NEW: mark ready after load as a fallback in case panel.js never sends LL_READY
+  frame.addEventListener("load", () => {
+    __ll_panelReady = true;
+    // Give panel a nudge (some setups wait for first message to initialize)
+    sendToPanel("LL_BOOT", { ts: Date.now() });
   });
 
-  // store refs for helpers
-  createPanel.panelEl = panelEl;
-  createPanel.panelContentEl = panelContentEl;
-  createPanel.urlInputEl = urlInputEl;
+  host.appendChild(frame);
+  __ll_frameHost = host;
+  __ll_frame = frame;
+  __ll_panelReady = false;
+
+  return host;
 }
 
-function normalizeText(s) { return (s || "").toLowerCase().trim(); }
-
-function sameOrigin(u) {
-  try { return new URL(u, location.href).origin === location.origin; }
-  catch { return false; }
+function removePanel() {
+  __ll_frameHost?.remove();
+  __ll_frameHost = null;
+  __ll_frame = null;
+  __ll_panelReady = false;
 }
 
-function guessPolicyLink() {
-  const anchors = Array.from(document.querySelectorAll("a[href]"));
-  let best = null;
-  let bestScore = 0;
-
-  for (const a of anchors) {
-    const href = (a.getAttribute("href") || "").trim();
-    if (!href || href.startsWith("javascript:") || href === "#") continue;
-
-    const text = normalizeText(a.textContent || a.getAttribute("aria-label") || "");
-    const hay = (text + " " + href.toLowerCase());
-
-    let score = 0;
-    for (const hint of POLICY_HINTS) {
-      if (hay.includes(hint)) score += (hint.length > 8 ? 3 : 1);
-    }
-
-    // Prefer same-origin links; prefer privacy over cookies if tied
-    if (sameOrigin(href)) score += 1.5;
-    if (text.includes("privacy")) score += 1;
-
-    if (a.closest("footer")) score += 1;
-    if (a.closest("header")) score += 0.5;
-
-    if (score > bestScore) { bestScore = score; best = a; }
-  }
-
-  if (!best) return null;
-  try { return new URL(best.href, window.location.href).toString(); }
-  catch { return null; }
-}
-
-function abs(u) { try { return new URL(u, location.origin).toString(); } catch { return null; } }
-
-async function probeCommonPolicyPaths() {
-  for (const p of PROBE_PATHS) {
-    const url = abs(p);
-    if (!url) continue;
-    try {
-      const html = await sendBg({ type: "FETCH_POLICY_HTML", url });
-      if (!html || typeof html !== "string") continue;
-
-      const hay = (html.slice(0, 6000) || "").toLowerCase();
-      const hasPrivacyish = ["privacy","gdpr","ochrana","súkrom","sukrom","osobn","cookie","soukrom"].some(k => hay.includes(k));
-      if (hasPrivacyish && html.length > 800) {
-        console.log("[LegalLens] probe hit:", url, "len:", html.length);
-        return { url, html };
-      }
-    } catch (e) {
-      // keep trying others
-    }
-  }
-  return null;
-}
-
-async function fetchAndSummarize(url, providedHtml = null, opts = {}) {
-  const panelContentEl = createPanel.panelContentEl;
-  const runSeq = ++state.runSeq;
-  state.inFlightSeq = runSeq;
-
+function sendToPanel(type, payload) {
+  if (!__ll_frame) return;
   try {
-    panelContentEl.innerHTML = `<div class="ll-section"><span class="ll-chip">Policy</span> ${url}</div><div class="ll-status">Fetching & summarizing…</div>`;
-
-    const html = providedHtml ?? await sendBg({ type: "FETCH_POLICY_HTML", url });
-    if (state.inFlightSeq !== runSeq) return; // a newer run started; ignore this result
-    if (!html || typeof html !== "string") throw new Error("Empty HTML returned");
-
-    const resp = await fetch(BACKEND_URL /* + "?debug=1" */, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ policy_url: url, html })
-    });
-    if (state.inFlightSeq !== runSeq) return; // newer run superseded
-    if (!resp.ok) throw new Error(`Backend error: ${resp.status}`);
-
-    const data = await resp.json();
-    if (state.inFlightSeq !== runSeq) return;
-
-    const { summary, risk, detected_language, extracted_preview } = data;
-    panelContentEl.innerHTML = `
-      <div class="ll-section"><span class="ll-chip">Policy</span> ${url}</div>
-      <div class="ll-section"><span class="ll-chip">Language</span> ${detected_language || "n/a"}</div>
-      <div class="ll-section"><span class="ll-chip">Risk</span> ${risk || "n/a"}</div>
-      <div class="ll-section">
-        <div class="ll-h">Quick Summary</div>
-        <div>${(summary || "").replace(/\n/g, "<br/>")}</div>
-      </div>
-      ${extracted_preview ? `<div class="ll-section"><div class="ll-h">Debug: extracted preview</div><div>${extracted_preview.replace(/\n/g,"<br/>")}</div></div>` : "" }
-    `;
-
-    state.summarizedUrls.add(url);
-    state.autoDone = true; // prevent auto re-scan loop
-  } catch (err) {
-    const m = (err && err.message) || String(err) || "Unknown error";
-    let tip = "";
-    if (/Extension context invalidated|message port closed/i.test(m)) {
-      tip = " (service worker slept — refresh the page and try again)";
-    }
-    panelContentEl.innerHTML = `<div class="ll-error">${m}${tip}</div>`;
-  } finally {
-    if (state.inFlightSeq === runSeq) {
-      state.inFlightSeq = 0;
-    }
-  }
+    __ll_frame.contentWindow.postMessage({ type, payload }, "*");
+  } catch {}
 }
 
-async function findAndSummarize({ force = false } = {}) {
-  const panelContentEl = createPanel.panelContentEl;
-  const urlInputEl = createPanel.urlInputEl;
-
-  try {
-    urlInputEl && (urlInputEl.value = "");
-    if (state.inFlightSeq && !force) return; // don't stack runs
-    if (state.autoDone && !force) return;    // only one auto run per page; use Rescan to force
-
-    let url = guessPolicyLink();
-    let html = null;
-
-    if (!url) {
-      panelContentEl.innerHTML = `<div class="ll-status">No link found, probing common paths…</div>`;
-      const probe = await probeCommonPolicyPaths();
-      if (probe) { url = probe.url; html = probe.html; }
-    }
-
-    if (!url) {
-      panelContentEl.innerHTML = `
-        <div class="ll-section">
-          <div class="ll-h">No Privacy/Cookie Policy found</div>
-          <div>Paste a policy URL below, or select text on the page and click <b>Summarize selection</b>.</div>
-        </div>`;
-      return;
-    }
-
-    if (state.summarizedUrls.has(url) && !force) {
-      panelContentEl.innerHTML = `
-        <div class="ll-section"><span class="ll-chip">Policy</span> ${url}</div>
-        <div class="ll-status">Already summarized. Click <b>Rescan</b> to force re-check.</div>`;
-      return;
-    }
-
-    await fetchAndSummarize(url, html, { force });
-  } catch (err) {
-    panelContentEl.innerHTML = `<div class="ll-error">${(err && err.message) || err}</div>`;
+// Receive resize + ready events from panel.html
+window.addEventListener("message", (e) => {
+  if (!e || !e.data) return;
+  if (e.data.type === "LL_READY") {
+    __ll_panelReady = true;
+  } else if (e.data.type === "LL_RESIZE" && __ll_frame) {
+    const h = Math.min(420, Math.max(100, Number(e.data.height) || 100));
+    __ll_frame.style.height = h + "px";
+  } else if (e.data.type === "LL_CLOSE") {
+    removePanel();
   }
-}
-
-function boot() {
-  createPanel();
-  // Debounced single auto-run; further auto runs disabled until user clicks Rescan
-  let t = null;
-  const schedule = () => { clearTimeout(t); t = setTimeout(() => findAndSummarize({ force: false }), 800); };
-  schedule();
-
-  // Observe but do not spam; only first auto run executes unless user forces Rescan
-  state.observer = new MutationObserver(() => {
-    if (!state.autoDone && !state.inFlightSeq) schedule();
-  });
-  state.observer.observe(document.documentElement, { subtree: true, childList: true });
-}
-
-// Toolbar icon / hotkey toggler
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  try {
-    if (msg?.type === "LL_TOGGLE_PANEL") {
-      createPanel();
-      const panelEl = createPanel.panelEl;
-      const panelContentEl = createPanel.panelContentEl;
-      panelEl.classList.toggle("ll-hidden");
-      if (!panelEl.classList.contains("ll-hidden")) {
-        panelContentEl.innerHTML = '<div class="ll-status">Scanning…</div>';
-        findAndSummarize({ force: false });
-      }
-      sendResponse(true);
-      return true;
-    }
-  } catch (e) {
-    sendResponse(false);
-  }
-  return false;
 });
 
-boot();
+// ========= Normalization for panel =========
+function normalizeForPanel(serverResp) {
+  if (!serverResp) {
+    return { verdict: "UNKNOWN", score: 0, top_reasons: ["No response"] };
+  }
+  const score =
+    typeof serverResp.total === "number" ? serverResp.total :
+    typeof serverResp.score === "number" ? serverResp.score : 0;
+
+  const reasons = Array.isArray(serverResp.reasons)
+    ? serverResp.reasons
+    : Array.isArray(serverResp.top_reasons) ? serverResp.top_reasons : [];
+
+  const verdict = serverResp.verdict || scoreToVerdict(score, reasons);
+  return { verdict, score, top_reasons: reasons.slice(0, 3) };
+}
+
+function scoreToVerdict(score, reasons = []) {
+  const joined = reasons.join(" ").toLowerCase();
+  if (/\b(tls fatal|invalid cert|phishing)\b/.test(joined)) return "RED";
+  if (score >= 50) return "RED";
+  if (score >= 20) return "YELLOW";
+  return "GREEN";
+}
+
+// ========= Orchestration =========
+function scoreAndRender() {
+  chrome.runtime.sendMessage({ kind: "LL_GET_HSTS" }, (h) => {
+    const hstsVal = h?.hsts ?? null;
+    const bundle = collectBundle(hstsVal);
+
+    chrome.runtime.sendMessage({ kind: "LL_SCORE", bundle }, (resp) => {
+      if (!resp) return;
+
+      if (resp.interstitial && resp.interstitial.type === "threat_feed_exact_hop") {
+        showLLInterstitial(resp.interstitial);
+      }
+
+      ensurePanelFrame();
+
+      const ui = normalizeForPanel(resp);
+
+      // Wait for panel, but don't hang forever — hard timeout fallback.
+      const start = Date.now();
+      (function sendWhenReady() {
+        if (__ll_panelReady || Date.now() - start > 2000) {
+          // Send both normalized UI and raw for Details tab
+          sendToPanel("LL_RENDER", { ui, resp, bundle });
+        } else {
+          setTimeout(sendWhenReady, 50);
+        }
+      })();
+
+      console.log("LegalLens verdict:", { ui, raw: resp });
+    });
+  });
+}
+
+// Toggle on command from toolbar click
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.kind === "LL_TOGGLE_PANEL") {
+    if (__ll_frameHost) removePanel();
+    else {
+      ensurePanelFrame();
+      scoreAndRender();
+    }
+  }
+});
+
+// Debug hotkey: Ctrl+Alt+L toggles
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.altKey && e.key.toLowerCase() === "l") {
+    if (__ll_frameHost) removePanel(); else { ensurePanelFrame(); scoreAndRender(); }
+  }
+});

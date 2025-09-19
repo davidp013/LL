@@ -1,4 +1,4 @@
-/* Optional extra theming; core styles are injected by content.js inside Shadow DOM. */
+/* Optional extra theming; core styles are injected by content_legacy.js inside Shadow DOM. */
 
 :root {
   --ll-bg: #ffffff;

@@ -4,27 +4,34 @@ def score(bundle: SignalBundle) -> ScoreResponse:
     reasons = []
     score = 0
 
-    # 1) HTTPS & cert health
-    if not bundle.transport.https or (bundle.transport.cert and not bundle.transport.cert.get("valid", True)):
-        score += 10; reasons.append("HTTPS/certificate issues")
+    # 1) HTTPS & certificate health (basic)
+    https = bool(bundle.transport.https)
+    cert = bundle.transport.cert or {}
+    cert_valid = cert.get("valid", True)
 
-    # 2) HSTS & mixed-content
-    if bundle.transport.hsts is False: score += 3; reasons.append("No HSTS")
-    if bundle.transport.mixed_content: score += 5; reasons.append("Mixed content")
+    if not https:
+        score += 10
+        reasons.append("Page not loaded over HTTPS")
+    if https and not cert_valid:
+        score += 10
+        reasons.append("Certificate invalid/expired")
 
-    # 3) Domain age (stub; fill via WHOIS later)
-    # score += ...
+    # 2) HSTS
+    hsts = bundle.transport.hsts
+    if https:
+        if hsts is False:
+            score += 3
+            reasons.append("No HSTS policy")
 
-    # 4) Lookalike v1 (stub; fill later)
-    # score += ...
-
-    # 5) E-shop identity (stub; fill later)
-    # 6) Payment methods risk (stub; fill later)
-    # 7) Official-domain linkage (defuser) (stub; negative weight)
-    # 8) Reputation (hard block handled in app)
+    # 3) Mixed content (only matters if main page is HTTPS)
+    if https and bundle.transport.mixed_content:
+        score += 5
+        reasons.append("Mixed content (HTTP subresources on HTTPS page)")
 
     verdict = "safe"
-    if score >= 65: verdict = "harmful"
-    elif score >= 45: verdict = "caution"
+    if score >= 65:
+        verdict = "harmful"
+    elif score >= 45:
+        verdict = "caution"
 
     return ScoreResponse(verdict=verdict, score=score, top_reasons=reasons[:3])
